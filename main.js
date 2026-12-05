@@ -363,7 +363,7 @@ ipcMain.handle('frame-pipeline', async (event, {
         if (!fs.existsSync(rifePath)) throw 'RIFE binary was not found in bin/win. Install rife-ncnn-vulkan.exe before raising the frame rate.';
         if (!fs.existsSync(path.join(modelPath, 'flownet.param'))) throw `RIFE model was not found in bin/win/rife-models/${RIFE_MODEL}.`;
         // RIFE runs after AI upscaling, so large frames need its UHD mode.
-        interpolation = { fpsTarget: String(fpsTarget), rifePath, modelPath, uhd: outputHeight > 1440 };
+        interpolation = { fpsTarget: String(fpsTarget), rifePath, modelPath, uhd: outputHeight > 1440, gpuAuto: normalizedGpuId === 'auto' };
     }
 
     const tmpBase = path.join(os.tmpdir(), `vu_${process.pid}_${Date.now()}`);
