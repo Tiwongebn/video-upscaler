@@ -39,6 +39,11 @@ document.getElementById('quality').addEventListener('input', e => {
 });
 document.getElementById('outputFormat').addEventListener('change', resetOutputSelection);
 document.getElementById('aiModel').addEventListener('change', updateAiHint);
+document.getElementById('fpsTarget').addEventListener('change', () => {
+    updateFpsHint();
+    updateModeUi();
+    resetOutputSelection();
+});
 
 const MODEL_SCALE = {
     'realesrgan-x4plus': 4,
@@ -100,28 +105,82 @@ function updateVulkanStatus() {
 }
 
 document.querySelectorAll('input[name="upscaleMode"]').forEach(radio => {
-    radio.addEventListener('change', (e) => {
-        const aiOptions = document.getElementById('aiOptions');
-        const isAI = e.target.value === 'ai';
-        if (aiOptions) aiOptions.style.display = isAI ? 'block' : 'none';
-        if (isAI) updateVulkanStatus();
+    radio.addEventListener('change', () => {
+        updateModeUi();
+        resetOutputSelection();
     });
 });
+
+function selectedFpsTarget() {
+    return document.getElementById('fpsTarget').value;
+}
+
+function targetFpsValue(sourceFps, fpsTarget) {
+    if (!fpsTarget || fpsTarget === 'off') return null;
+    const multiplier = /^x(\d+)$/.exec(fpsTarget);
+    if (multiplier) return sourceFps ? sourceFps * Number(multiplier[1]) : null;
+    return Number(fpsTarget);
+}
+
+function formatFps(fps) {
+    return Number.isInteger(fps) ? String(fps) : fps.toFixed(2).replace(/\.?0+$/, '');
+}
+
+function updateFpsHint() {
+    const hint = document.getElementById('fpsHint');
+    if (!hint) return;
+    const fpsTarget = selectedFpsTarget();
+    const sourceFps = sourceInfo.fps;
+    if (fpsTarget === 'off') {
+        hint.textContent = sourceFps
+            ? `Source is ${formatFps(sourceFps)} fps — RIFE can generate in-between frames`
+            : 'Uses RIFE to generate in-between frames';
+        hint.style.color = '';
+        return;
+    }
+    const target = targetFpsValue(sourceFps, fpsTarget);
+    if (!sourceFps) {
+        hint.textContent = 'Load a file to see the output frame rate';
+        hint.style.color = '';
+    } else if (target <= sourceFps + 0.01) {
+        hint.textContent = `Source is already ${formatFps(sourceFps)} fps — choose a higher target`;
+        hint.style.color = '#c84a4a';
+    } else {
+        hint.textContent = `Output: ${formatFps(sourceFps)} → ${formatFps(target)} fps`;
+        hint.style.color = '';
+    }
+}
+
+function updateModeUi() {
+    const mode = selectedUpscaleMode();
+    const interpolate = selectedFpsTarget() !== 'off';
+    const aiOptions = document.getElementById('aiOptions');
+    const vulkanOptions = document.getElementById('vulkanOptions');
+    const resolutionGroup = document.getElementById('resolutionGroup');
+    const modeHint = document.getElementById('upscaleModeHint');
+    if (aiOptions) aiOptions.style.display = mode === 'ai' ? 'block' : 'none';
+    if (vulkanOptions) vulkanOptions.style.display = (mode === 'ai' || interpolate) ? 'block' : 'none';
+    if (resolutionGroup) resolutionGroup.style.display = mode === 'none' ? 'none' : '';
+    if (modeHint) modeHint.hidden = mode !== 'none';
+    if (mode === 'ai' || interpolate) updateVulkanStatus();
+
+    if (mode === 'none' && interpolate) upscaleBtn.textContent = 'Raise Frame Rate';
+    else if (mode === 'none') upscaleBtn.textContent = 'Choose a method';
+    else if (interpolate) upscaleBtn.textContent = 'Upscale + Raise FPS';
+    else upscaleBtn.textContent = 'Upscale Video';
+}
 
 const STAGE_LABELS = {
     probing: 'Reading file...',
     extracting: 'Extracting frames',
     upscaling: 'AI upscaling',
+    interpolating: 'AI frame interpolation',
     assembling: 'Reassembling video',
     done: 'Complete',
 };
-const STAGE_OFFSETS = { probing: 0, extracting: 5, upscaling: 15, assembling: 85, done: 100 };
-const STAGE_RANGES = { probing: 5, extracting: 10, upscaling: 70, assembling: 15, done: 0 };
 
-ipcRenderer.on('ai-upscale-progress', (event, { stage, percent, detail }) => {
-    const offset = STAGE_OFFSETS[stage] ?? 0;
-    const range = STAGE_RANGES[stage] ?? 100;
-    const overall = stage === 'done' ? 100 : Math.floor(offset + (Number(percent || 0) / 100) * range);
+ipcRenderer.on('ai-upscale-progress', (event, { stage, overall: rawOverall, detail }) => {
+    const overall = stage === 'done' ? 100 : Math.max(0, Math.min(99, Math.floor(Number(rawOverall || 0))));
     progressFill.style.width = `${overall}%`;
     progressText.textContent = `${overall}%`;
     if (progressLabel) progressLabel.textContent = STAGE_LABELS[stage] ?? stage;
@@ -138,6 +197,8 @@ let lastOutputPath = null;
 const VALID_EXTS = ['.mp4', '.mov', '.avi', '.mkv', '.webm'];
 
 updateAiHint();
+updateFpsHint();
+updateModeUi();
 
 function formatBytes(bytes) {
     if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
@@ -226,6 +287,7 @@ function populateFileInfo(filePath) {
             infoRes.classList.add('populated');
         }
         updateAiHint();
+        updateFpsHint();
     }).catch(() => {
         infoDuration.textContent = 'Unknown';
         infoRes.textContent = 'Unknown';
@@ -241,6 +303,7 @@ function handleFile(filePath) {
     selectedFilePath = filePath;
     sourceInfo = {};
     updateAiHint();
+    updateFpsHint();
     resetOutputSelection();
     setStatus('', '');
     populateFileInfo(filePath);
@@ -286,6 +349,8 @@ outputBtn.addEventListener('click', async () => {
     const result = await ipcRenderer.invoke('select-output', {
         inputPath: selectedFilePath,
         outputFormat: document.getElementById('outputFormat').value,
+        upscaleMode: selectedUpscaleMode(),
+        fpsTarget: selectedFpsTarget(),
     });
     if (result) {
         selectedOutputPath = result;
@@ -331,8 +396,24 @@ upscaleBtn.addEventListener('click', async () => {
         return;
     }
 
-    const isAI = selectedUpscaleMode() === 'ai';
-    if (!isAI && !validateTargetResolution()) return;
+    const upscaleMode = selectedUpscaleMode();
+    const fpsTarget = selectedFpsTarget();
+    const interpolate = fpsTarget !== 'off';
+    if (upscaleMode === 'none' && !interpolate) {
+        setStatus('Choose an upscale method or a frame rate.', 'error');
+        return;
+    }
+    if (upscaleMode === 'standard' && !validateTargetResolution()) return;
+    if (interpolate && sourceInfo.fps) {
+        const target = targetFpsValue(sourceInfo.fps, fpsTarget);
+        if (target <= sourceInfo.fps + 0.01) {
+            setStatus(`Choose a frame rate above the source (${formatFps(sourceInfo.fps)} fps).`, 'error');
+            return;
+        }
+    }
+    // Plain Standard upscaling keeps the fast single-pass (hardware) path;
+    // anything involving AI works on extracted frames.
+    const useFramePipeline = upscaleMode !== 'standard' || interpolate;
 
     progressFill.style.width = '0%';
     progressText.textContent = '0%';
@@ -351,14 +432,23 @@ upscaleBtn.addEventListener('click', async () => {
      const audioMode        = document.querySelector('input[name="audio"]:checked')?.value ?? 'copy';
 
     try {
-          const result = isAI
-            ? await ipcRenderer.invoke('ai-upscale-video', {
+          const result = useFramePipeline
+            ? await ipcRenderer.invoke('frame-pipeline', {
                 inputPath: selectedFilePath,
+                upscaleMode,
                 modelName: document.getElementById('aiModel').value,
+                resolution:      document.getElementById('resolution').value,
+                denoiseStrength: parseFloat(document.getElementById('denoise').value),
+                sharpenStrength: parseFloat(document.getElementById('sharpen').value),
+                fpsTarget,
                 codecPreference,
+                audioMode,
+                crf: parseInt(document.getElementById('quality').value, 10),
                 outputFormat: document.getElementById('outputFormat').value,
                 outputPath: selectedOutputPath,
                 vulkanGpuId: document.getElementById('vulkanGpu').value,
+                sourceWidth: sourceInfo.width,
+                sourceHeight: sourceInfo.height,
             })
             : await ipcRenderer.invoke('upscale-video', {
                 inputPath:       selectedFilePath,

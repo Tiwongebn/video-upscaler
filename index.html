@@ -27,7 +27,7 @@
     <!-- Sidebar -->
     <aside class="sidebar">
 
-        <div class="field-group">
+        <div class="field-group" id="resolutionGroup">
             <label class="field-label">Resolution</label>
             <select id="resolution" class="select-control">
                 <option value="1280:720">720p — 1280×720</option>
@@ -83,7 +83,30 @@
                     <input type="radio" name="upscaleMode" value="ai">
                     <span>AI</span>
                 </label>
+                <label class="seg-option">
+                    <input type="radio" name="upscaleMode" value="none">
+                    <span>Off</span>
+                </label>
             </div>
+            <p class="field-hint" id="upscaleModeHint" hidden>Keeps the original resolution</p>
+        </div>
+
+        <div class="field-group">
+            <label class="field-label" for="fpsTarget">Frame Rate (AI interpolation)</label>
+            <select id="fpsTarget" class="select-control">
+                <option value="off" selected>Off — keep source frame rate</option>
+                <optgroup label="Multiply">
+                    <option value="x2">2× frame rate</option>
+                    <option value="x3">3× frame rate</option>
+                    <option value="x4">4× frame rate</option>
+                </optgroup>
+                <optgroup label="Target">
+                    <option value="30">30 fps</option>
+                    <option value="60">60 fps</option>
+                    <option value="120">120 fps</option>
+                </optgroup>
+            </select>
+            <p class="field-hint" id="fpsHint">Uses RIFE to generate in-between frames</p>
         </div>
 
         <div class="field-group" id="aiOptions" style="display:none">
@@ -102,8 +125,10 @@
                 </optgroup>
             </select>
             <p class="field-hint" id="aiModelHint"></p>
+        </div>
 
-             <label class="field-label" for="vulkanGpu">GPU Device</label>
+        <div class="field-group" id="vulkanOptions" style="display:none">
+            <label class="field-label" for="vulkanGpu">GPU Device</label>
             <select id="vulkanGpu" class="select-control">
                 <option value="auto" selected>Auto (prefer NVIDIA)</option>
                 <option value="0">Device 0</option>
