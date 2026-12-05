@@ -143,38 +143,214 @@ function aiUpscaleFrames(inDir, outDir, upscale, gpuId, totalFrames, ctx) {
     });
 }
 
-function interpolateFrames(inDir, outDir, interpolation, gpuId, targetFrames, ctx) {
+// ── RIFE ──
+//
+// rife-ncnn-vulkan writes everything useful to stderr: the Vulkan device list
+// ("[0 NVIDIA GeForce ...]  queueC=..."), errors, and with -v one
+// "<in0> <in1> <t> -> <out> done" line per frame. Decode/encode failures are
+// printed but do NOT stop the process, so we watch for them ourselves.
+
+const RIFE_TEST_TIMEOUT_MS = 3 * 60 * 1000;   // first run may compile GPU shaders
+const RIFE_STALL_TIMEOUT_MS = 5 * 60 * 1000;  // no new frame for this long = stuck
+// Lines after which RIFE keeps running but will never produce usable output.
+const RIFE_FATAL_LINE = /invalid gpu device|unknown model|only rife-v4|invalid outputpath|(decode|encode) image .* failed|vkAllocateMemory failed|out of (device |host )?memory|vkCreateInstance failed/i;
+const RIFE_ERROR_LINE = /fail|error|invalid|unknown|not support/i;
+
+function rifeDeviceName(stderr, gpuId) {
+    const match = new RegExp(`^\\[${gpuId} ([^\\]]+)\\]`, 'm').exec(stderr);
+    return match ? match[1].trim() : null;
+}
+
+// Picks the best Vulkan device from RIFE's device list: NVIDIA, then other
+// discrete GPUs, then device 0.
+function pickRifeDevice(stderr) {
+    const devices = [...stderr.matchAll(/^\[(\d+) ([^\]]+)\]\s+queueC=/gm)].map(m => ({ id: m[1], name: m[2] }));
+    const nvidia = devices.find(d => /nvidia/i.test(d.name));
+    const discrete = devices.find(d => /radeon rx|geforce|quadro|rtx|arc a/i.test(d.name));
+    return (nvidia || discrete || devices[0])?.id ?? null;
+}
+
+function rifeDeviceCount(stderr) {
+    return (stderr.match(/^\[\d+ [^\]]+\]\s+queueC=/gm) || []).length;
+}
+
+function describeRifeFailure(reason, stderr, gpuId) {
+    const lines = stderr.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    const fatal = lines.filter(l => RIFE_ERROR_LINE.test(l) && !/queueC=| done$/.test(l));
+    const devices = rifeDeviceCount(stderr);
+    let hint = '';
+    if (/invalid gpu device/i.test(stderr)) {
+        hint = devices
+            ? ` This PC has ${devices} Vulkan device${devices > 1 ? 's' : ''} (0${devices > 1 ? `–${devices - 1}` : ''}); pick one of those under GPU Device.`
+            : ' Pick a different device under GPU Device.';
+    }
+    if (/no progress/.test(reason)) {
+        hint = ' Try another GPU Device, update your graphics driver, or check that the GPU has enough free memory.';
+    }
+    const deviceName = rifeDeviceName(stderr, gpuId);
+    const otherLines = lines.filter(l => !/^\[\d+ [^\]]+\]/.test(l) && !/ done$/.test(l));
+    const detail = fatal.length ? fatal.slice(-2).join(' | ')
+        : otherLines.length ? otherLines.slice(-2).join(' | ')
+        : deviceName ? `using ${deviceName}, no error was printed` : 'RIFE printed nothing';
+    const err = new Error(`RIFE ${reason} on GPU device ${gpuId}: ${detail}.${hint}`);
+    err.rifeLog = stderr;
+    return err;
+}
+
+// Spawns RIFE and resolves with its stderr. Rejects with a readable error if it
+// exits non-zero, prints a fatal line, or makes no progress for stallMs.
+function runRife(rifePath, args, { ctx, gpuId, onLine, stallMs, isProgress }) {
     return new Promise((resolve, reject) => {
-        ctx.log(`[RIFE] Vulkan GPU device: ${gpuId}, target frames: ${targetFrames}`);
-        const args = [
-            '-i', inDir, '-o', outDir,
-            '-m', interpolation.modelPath,
-            '-n', targetFrames,
-            '-g', gpuId,
-            '-f', FRAME_PATTERN,
-        ];
-        if (interpolation.uhd) args.push('-u');
-        const proc = spawn(interpolation.rifePath, args.map(String), { windowsHide: true });
+        ctx.log(`[RIFE] ${rifePath} ${args.join(' ')}`);
+        const proc = spawn(rifePath, args.map(String), { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
         ctx.setActive(proc);
 
-        // RIFE prints little useful progress, so count finished files instead.
-        const timer = setInterval(() => {
-            let done = 0;
-            try { done = countFrames(outDir); } catch { /* dir may be mid-write */ }
-            ctx.progress('interpolating', safePercent(done, targetFrames), `Interpolating frame ${done} of ${targetFrames}`);
-        }, 500);
+        let stderr = '';
+        let partial = '';
+        let settled = false;
+        let lastActivity = Date.now();
 
-        let stderrTail = '';
-        proc.stderr.on('data', (d) => { stderrTail = (stderrTail + d.toString()).slice(-2000); });
-        proc.on('error', (err) => { clearInterval(timer); reject(err); });
+        const finish = (err) => {
+            if (settled) return;
+            settled = true;
+            clearInterval(watchdog);
+            if (err) {
+                try { proc.kill('SIGTERM'); } catch { /* already gone */ }
+                reject(err);
+            } else {
+                resolve(stderr);
+            }
+        };
+
+        const watchdog = setInterval(() => {
+            if (isProgress?.()) lastActivity = Date.now();
+            if (Date.now() - lastActivity > stallMs) {
+                const mins = Math.max(1, Math.round(stallMs / 60000));
+                finish(describeRifeFailure(`made no progress for ${mins} minute${mins > 1 ? 's' : ''}`, stderr, gpuId));
+            }
+        }, 1000);
+
+        const handle = (data) => {
+            const text = partial + data.toString();
+            const lines = text.split(/\r?\n/);
+            partial = lines.pop();
+            for (const raw of lines) {
+                const line = raw.trim();
+                if (!line) continue;
+                // Keep the head (device list) and a rolling tail of the log.
+                stderr = stderr.length < 4000 ? stderr + line + '\n' : stderr.slice(0, 2000) + stderr.slice(-2000) + line + '\n';
+                if (/ done$/.test(line)) {
+                    lastActivity = Date.now();
+                    onLine?.(line, stderr);
+                    continue;
+                }
+                ctx.log(`[RIFE] ${line}`);
+                if (RIFE_FATAL_LINE.test(line)) {
+                    return finish(describeRifeFailure('failed', stderr, gpuId));
+                }
+                onLine?.(line, stderr);
+            }
+        };
+        proc.stderr.on('data', handle);
+        proc.stdout.on('data', handle);
+        proc.on('error', (err) => finish(new Error(`Could not start RIFE (${rifePath}): ${err.message}`)));
         proc.on('close', (code) => {
-            clearInterval(timer);
+            if (partial) handle('\n');
             ctx.log(`[RIFE] exit code: ${code}`);
-            if (code === 0) return resolve();
-            const lastLine = stderrTail.trim().split('\n').pop() || '';
-            reject(new Error(`RIFE exited with code ${code}${lastLine ? `: ${lastLine}` : ''}`));
+            if (code === 0) finish();
+            else finish(describeRifeFailure(`exited with code ${code}`, stderr, gpuId));
         });
     });
+}
+
+// Interpolates one frame between the first two inputs. This catches a wrong GPU,
+// missing model or a driver problem in seconds instead of after a long silent wait,
+// and tells us which device RIFE is really using.
+async function rifeSmokeTest(inDir, testDir, interpolation, gpuId, ctx) {
+    const inputs = fs.readdirSync(inDir).filter(n => n.toLowerCase().endsWith('.jpg')).sort().slice(0, 2);
+    fs.mkdirSync(testDir, { recursive: true });
+    const outPath = path.join(testDir, 'test.jpg');
+    const args = ['-0', path.join(inDir, inputs[0]), '-1', path.join(inDir, inputs[1]), '-o', outPath,
+        '-m', interpolation.modelPath, '-g', gpuId, '-v'];
+    if (interpolation.uhd) args.push('-u');
+
+    ctx.progress('interpolating', 0, `Starting RIFE on GPU device ${gpuId} (first run can take a minute)...`);
+    const started = Date.now();
+    const stderr = await runRife(interpolation.rifePath, args, {
+        ctx, gpuId,
+        stallMs: interpolation.testTimeoutMs ?? RIFE_TEST_TIMEOUT_MS,
+        onLine: (line, log) => {
+            const name = rifeDeviceName(log, gpuId);
+            if (name) ctx.progress('interpolating', 0, `Starting RIFE on ${name}...`);
+        },
+    });
+    if (!fs.existsSync(outPath)) {
+        throw describeRifeFailure('finished the test frame but wrote no image', stderr, gpuId);
+    }
+    const device = rifeDeviceName(stderr, gpuId);
+    ctx.log(`[RIFE] test frame OK on ${device || `device ${gpuId}`} in ${Date.now() - started} ms`);
+    return device;
+}
+
+async function interpolateFrames(inDir, outDir, interpolation, gpuId, targetFrames, ctx, testDir) {
+    ctx.log(`[RIFE] Vulkan GPU device: ${gpuId}, target frames: ${targetFrames}`);
+    let device;
+    try {
+        device = await rifeSmokeTest(inDir, testDir, interpolation, gpuId, ctx);
+    } catch (err) {
+        // "Auto" guesses the device number from nvidia-smi; if that guess doesn't
+        // exist on this PC, use RIFE's own device list instead.
+        const picked = interpolation.gpuAuto && /invalid gpu device/i.test(err.message)
+            ? pickRifeDevice(err.rifeLog || '') : null;
+        if (picked === null || picked === String(gpuId)) throw err;
+        ctx.log(`[RIFE] device ${gpuId} does not exist, retrying on device ${picked}`);
+        gpuId = picked;
+        device = await rifeSmokeTest(inDir, testDir, interpolation, gpuId, ctx);
+    }
+    const deviceLabel = device ? ` on ${device}` : '';
+
+    let doneLines = 0;
+    let filesDone = 0;
+    let lastFilesDone = 0;
+    const started = Date.now();
+    const report = () => {
+        try { filesDone = countFrames(outDir); } catch { /* dir may be mid-write */ }
+        const done = Math.max(doneLines, filesDone);
+        const elapsed = (Date.now() - started) / 1000;
+        const rate = done > 0 ? done / elapsed : 0;
+        const eta = rate > 0 ? ` · ${Math.ceil((targetFrames - done) / rate / 60)} min left` : '';
+        ctx.progress('interpolating', safePercent(done, targetFrames),
+            `Interpolating frame ${done} of ${targetFrames}${deviceLabel}${rate ? ` · ${rate.toFixed(1)} fps` : ''}${eta}`);
+    };
+    const timer = setInterval(report, 1000);
+
+    const args = [
+        '-i', inDir, '-o', outDir,
+        '-m', interpolation.modelPath,
+        '-n', targetFrames,
+        '-g', gpuId,
+        '-f', FRAME_PATTERN,
+        '-v',
+    ];
+    if (interpolation.uhd) args.push('-u');
+    try {
+        await runRife(interpolation.rifePath, args, {
+            ctx, gpuId,
+            stallMs: interpolation.stallTimeoutMs ?? RIFE_STALL_TIMEOUT_MS,
+            onLine: (line) => { if (/ done$/.test(line)) doneLines++; },
+            isProgress: () => {
+                // Saved files also count as progress (in case -v output is buffered).
+                let n = 0;
+                try { n = countFrames(outDir); } catch { /* ignore */ }
+                const moved = n > lastFilesDone;
+                lastFilesDone = n;
+                return moved;
+            },
+        });
+    } finally {
+        clearInterval(timer);
+    }
+    report();
 }
 
 function assembleVideo(framesDir, audioPath, outputPath, rate, frameCount, opts, ctx) {
@@ -279,7 +455,7 @@ async function runFramePipeline(opts, hooks = {}) {
         fs.mkdirSync(interpDir, { recursive: true });
         const targetFrames = Math.round(frameCount * rateToNumber(outputRate) / rateToNumber(sourceRate));
         ctx.progress('interpolating', 0, `Interpolating ${describeFps(sourceRate)} → ${describeFps(outputRate)} fps...`);
-        await interpolateFrames(currentDir, interpDir, opts.interpolation, opts.gpuId, targetFrames, ctx);
+        await interpolateFrames(currentDir, interpDir, opts.interpolation, opts.gpuId, targetFrames, ctx, path.join(opts.tmpBase, 'rife-test'));
         currentDir = interpDir;
         frameCount = countFrames(interpDir);
         if (frameCount === 0) throw new Error('RIFE did not produce any frames.');
